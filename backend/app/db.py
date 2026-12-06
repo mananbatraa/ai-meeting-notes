@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import threading
 import uuid
 from collections.abc import Callable, Iterator
@@ -12,7 +13,23 @@ from pathlib import Path
 from sqlalchemy import JSON, Date, DateTime, Engine, String, Text, create_engine, event, func, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-from .schemas import JobStatus, MeetingDetail, MeetingNotes, MeetingSummary, StoredNotes, Transcript
+from .schemas import (
+    ActionItemInbox,
+    ActionItemStatus,
+    InboxActionItem,
+    JobStatus,
+    MeetingDetail,
+    MeetingNotes,
+    MeetingSummary,
+    SearchHit,
+    SearchResults,
+    SnippetPart,
+    StoredNotes,
+    Transcript,
+)
+from .services import search as fts
+
+log = logging.getLogger(__name__)
 
 
 def _utcnow() -> dt.datetime:
@@ -76,9 +93,22 @@ class Database:
         if url.startswith("sqlite"):
             event.listen(self.engine, "connect", _sqlite_pragmas)
         self._sessions = sessionmaker(self.engine, expire_on_commit=False)
+        # Full-text search needs SQLite's FTS5; on other databases it is switched off.
+        self.search_enabled = self.engine.dialect.name == "sqlite"
 
     def create_all(self) -> None:
         Base.metadata.create_all(self.engine)
+        if not self.search_enabled:
+            return
+        with self.session() as s:
+            if not fts.create_schema(s.connection()):
+                return
+            # New or outdated index: fill it from what is already stored.
+            meetings = s.scalars(select(Meeting)).all()
+            for m in meetings:
+                _index_meeting(s, m, notes=True, transcript=True)
+            if meetings:
+                log.info("built the search index for %d meetings", len(meetings))
 
     @contextmanager
     def session(self) -> Iterator[Session]:
@@ -98,6 +128,17 @@ def _sqlite_pragmas(dbapi_conn, _record) -> None:  # type: ignore[no-untyped-def
     cur.close()
 
 
+def _index_meeting(s: Session, m: Meeting, *, notes: bool, transcript: bool) -> None:
+    """Re-index the parts of one meeting that changed, in the caller's transaction."""
+    conn = s.connection()
+    if notes:
+        stored = StoredNotes.model_validate(m.notes) if m.notes else None
+        fts.replace_docs(conn, m.id, fts.NOTE_KINDS, fts.note_docs(m.title, stored))
+    if transcript:
+        t = Transcript.model_validate(m.transcript) if m.transcript else None
+        fts.replace_docs(conn, m.id, frozenset({fts.DocKind.transcript}), fts.transcript_docs(t))
+
+
 class NotesNotReadyError(LookupError):
     """The meeting exists but has no notes to edit yet."""
 
@@ -106,6 +147,11 @@ class MeetingRepository:
     def __init__(self, db: Database) -> None:
         self.db = db
         self._write_lock = threading.Lock()
+
+    def _reindex(self, s: Session, m: Meeting, *, notes: bool, transcript: bool) -> None:
+        if self.db.search_enabled:
+            s.flush()
+            _index_meeting(s, m, notes=notes, transcript=transcript)
 
     def create(
         self,
@@ -126,6 +172,7 @@ class MeetingRepository:
             )
             s.add(m)
             s.flush()
+            self._reindex(s, m, notes=True, transcript=True)
             return m.to_summary()
 
     def get(self, meeting_id: str) -> MeetingDetail | None:
@@ -170,6 +217,7 @@ class MeetingRepository:
             if m is None:
                 raise KeyError(meeting_id)
             m.transcript = transcript.model_dump()
+            self._reindex(s, m, notes=False, transcript=True)
 
     def save_notes(self, meeting_id: str, notes: MeetingNotes) -> None:
         with self.db.session() as s:
@@ -180,6 +228,7 @@ class MeetingRepository:
             m.title = m.title or notes.title
             m.status = JobStatus.completed.value
             m.error = None
+            self._reindex(s, m, notes=True, transcript=False)
 
     def update_notes[T](self, meeting_id: str, mutate: Callable[[StoredNotes], T]) -> T:
         """Read-modify-write the stored notes atomically and return ``mutate``'s result.
@@ -198,6 +247,7 @@ class MeetingRepository:
             result = mutate(notes)
             # Re-validate so a mutation can never persist something the API would reject.
             m.notes = StoredNotes.model_validate(notes.model_dump()).model_dump(mode="json")
+            self._reindex(s, m, notes=True, transcript=False)
             return result
 
     def clear_audio_path(self, meeting_id: str) -> None:
@@ -213,3 +263,90 @@ class MeetingRepository:
                 return False
             s.delete(m)
             return True
+
+    def search(
+        self, query: str, *, kinds: frozenset[fts.DocKind] | None = None, limit: int = 20, offset: int = 0
+    ) -> SearchResults:
+        """Rank every meeting's notes and transcript lines against ``query`` (BM25)."""
+        match = fts.build_match(query)
+        if match is None or not self.db.search_enabled:
+            return SearchResults(query=query, items=[], total=0)
+        with self.db.session() as s:
+            hits, total = fts.search(s.connection(), match, kinds=kinds, limit=limit, offset=offset)
+            meetings = {
+                m.id: m
+                for m in s.scalars(select(Meeting).where(Meeting.id.in_({h.meeting_id for h in hits})))
+            }
+            items = []
+            for h in hits:
+                m = meetings[h.meeting_id]
+                items.append(
+                    SearchHit(
+                        meeting_id=m.id,
+                        meeting_title=m.title or m.filename,
+                        meeting_date=m.meeting_date,
+                        kind=h.kind.value,
+                        ref=h.ref,
+                        timestamp_s=h.start,
+                        snippet=[SnippetPart(text=t, match=hit) for t, hit in fts.split_snippet(h.snippet)],
+                    )
+                )
+            return SearchResults(query=query, items=items, total=total)
+
+    def action_items(
+        self,
+        *,
+        today: dt.date,
+        status: ActionItemStatus = ActionItemStatus.open,
+        owner: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> ActionItemInbox:
+        """Action items from every meeting: overdue first, then by due date, undated last."""
+        with self.db.session() as s:
+            rows = s.execute(
+                select(
+                    Meeting.id, Meeting.title, Meeting.filename, Meeting.meeting_date, Meeting.notes
+                ).where(Meeting.notes.is_not(None))
+            ).all()
+        wanted_owner = owner.strip().casefold() if owner and owner.strip() else None
+        owners: dict[str, str] = {}
+        items: list[InboxActionItem] = []
+        for mid, title, filename, meeting_date, raw in rows:
+            if not raw:  # JSON null
+                continue
+            notes = StoredNotes.model_validate(raw)
+            for a in notes.action_items:
+                if a.owner:
+                    owners.setdefault(a.owner.casefold(), a.owner)
+                if status is ActionItemStatus.open and a.done:
+                    continue
+                if status is ActionItemStatus.done and not a.done:
+                    continue
+                if wanted_owner and (a.owner or "").casefold() != wanted_owner:
+                    continue
+                items.append(
+                    InboxActionItem(
+                        **a.model_dump(),
+                        meeting_id=mid,
+                        meeting_title=title or notes.title or filename,
+                        meeting_date=meeting_date,
+                        overdue=not a.done and a.due_date is not None and a.due_date < today,
+                    )
+                )
+        priority = {"high": 0, "medium": 1, "low": 2}
+        items.sort(
+            key=lambda i: (
+                i.done,
+                i.due_date is None,
+                i.due_date or dt.date.max,
+                priority[i.priority.value],
+                i.meeting_date,
+                i.task.casefold(),
+            )
+        )
+        return ActionItemInbox(
+            items=items[offset : offset + limit],
+            total=len(items),
+            owners=sorted(owners.values(), key=str.casefold),
+        )

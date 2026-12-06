@@ -14,17 +14,21 @@ from fastapi.responses import PlainTextResponse
 from ..db import NotesNotReadyError
 from ..schemas import (
     ActionItemCreate,
+    ActionItemInbox,
     ActionItemPatch,
+    ActionItemStatus,
     JobStatus,
     MeetingDetail,
     MeetingList,
     MeetingSummary,
+    SearchResults,
     StoredNotes,
     TrackedActionItem,
     TranscriptIn,
 )
 from ..services.export import to_markdown
 from ..services.pipeline import IN_FLIGHT
+from ..services.search import DocKind
 from ..services.transcript_parser import parse_transcript
 from .deps import AppContainer, get_container
 
@@ -243,6 +247,32 @@ def delete_action_item(c: Container, meeting_id: str, item_id: str) -> None:
         del notes.action_items[_find(notes, item_id)]
 
     _edit_notes(c, meeting_id, remove)
+
+
+@router.get("/search", response_model=SearchResults)
+def search_meetings(
+    c: Container,
+    q: Annotated[
+        str, Query(min_length=1, max_length=500, description='Words to find; "quotes" for a phrase')
+    ],
+    kind: Annotated[list[DocKind] | None, Query(description="Only these parts of a meeting")] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> SearchResults:
+    """Search every meeting's notes and transcript, best match first, with highlighted snippets."""
+    return c.repo.search(q, kinds=frozenset(kind) if kind else None, limit=limit, offset=offset)
+
+
+@router.get("/action-items", response_model=ActionItemInbox)
+def list_action_items(
+    c: Container,
+    status_: Annotated[ActionItemStatus, Query(alias="status")] = ActionItemStatus.open,
+    owner: Annotated[str | None, Query(max_length=100, description="Case-insensitive owner name")] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> ActionItemInbox:
+    """Action items from every meeting, overdue and soonest first, for a follow-up view."""
+    return c.repo.action_items(today=_today(), status=status_, owner=owner, limit=limit, offset=offset)
 
 
 @router.get("/config")

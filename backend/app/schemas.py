@@ -197,3 +197,51 @@ class TranscriptIn(BaseModel):
     text: str = Field(min_length=1)
     title: str | None = Field(default=None, max_length=200)
     meeting_date: dt.date | None = None
+
+
+class SnippetPart(BaseModel):
+    text: str
+    match: bool = Field(description="True for the words that matched the query.")
+
+
+class SearchHit(BaseModel):
+    meeting_id: str
+    meeting_title: str
+    meeting_date: dt.date
+    kind: str = Field(
+        description="title, summary, key_point, decision, action_item, open_question, transcript"
+    )
+    ref: str | None = Field(
+        default=None, description="Action item id, or index of the item or transcript line."
+    )
+    timestamp_s: float | None = Field(
+        default=None, description="Where in the meeting the match is, if known."
+    )
+    snippet: list[SnippetPart]
+
+
+class SearchResults(BaseModel):
+    query: str
+    items: list[SearchHit]
+    total: int
+
+
+class ActionItemStatus(StrEnum):
+    open = "open"
+    done = "done"
+    all = "all"
+
+
+class InboxActionItem(TrackedActionItem):
+    """An action item with the meeting it came from, for the cross-meeting list."""
+
+    meeting_id: str
+    meeting_title: str
+    meeting_date: dt.date
+    overdue: bool
+
+
+class ActionItemInbox(BaseModel):
+    items: list[InboxActionItem]
+    total: int
+    owners: list[str] = Field(description="Everyone who owns an item in any meeting, for filtering.")
