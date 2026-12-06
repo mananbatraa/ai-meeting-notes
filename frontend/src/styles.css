@@ -124,3 +124,20 @@ button.link.danger { color: var(--danger); }
 .item-form input[aria-label$="task"] { flex: 3 1 14rem; }
 .add-item { margin-top: 0.75rem; }
 .date { white-space: nowrap; }
+
+/* search and the cross-meeting action item list */
+.search-box { margin: 0.75rem 0 0; }
+.search-box input { width: 100%; border: 1px solid var(--border); border-radius: 8px; padding: 0.45rem 0.6rem; background: var(--bg); }
+.nav { display: flex; gap: 0.5rem; margin: 0.75rem 0 1rem; }
+.nav button { flex: 1; white-space: nowrap; padding: 0.4rem 0.5rem; }
+.nav [aria-current="page"] { border-color: var(--accent); color: var(--accent); }
+.search-group h3 { margin-bottom: 0; }
+button.link-title { background: none; border: 0; padding: 0; font-weight: 700; text-align: left; color: var(--accent); }
+.hits { list-style: none; padding: 0; margin: 0.5rem 0 0; }
+button.hit { display: flex; flex-direction: column; align-items: flex-start; gap: 0.1rem; width: 100%; text-align: left; border: 0; border-radius: 8px; padding: 0.4rem 0.5rem; background: none; }
+button.hit:hover { background: var(--bg); }
+.hit-kind { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.snippet mark { background: var(--highlight); color: inherit; border-radius: 3px; padding: 0 0.1rem; }
+.tag.overdue { color: var(--danger); border-color: var(--danger); }
+.overdue-count { color: var(--danger); }
+.table-tools .tabs { margin-bottom: 0; }

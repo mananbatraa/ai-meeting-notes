@@ -10,6 +10,8 @@ import { segmentAt, TranscriptView } from "./TranscriptView";
 
 interface Props {
   id: string;
+  /** Open the transcript at this moment (seconds), e.g. from a search hit. */
+  seekTo?: number | null;
   onChanged: () => unknown;
   onDeleted: () => void;
 }
@@ -23,9 +25,9 @@ function download(name: string, text: string) {
   URL.revokeObjectURL(url);
 }
 
-export function MeetingView({ id, onChanged, onDeleted }: Props) {
+export function MeetingView({ id, seekTo = null, onChanged, onDeleted }: Props) {
   const { meeting, error, notFound, refresh, update } = useMeeting(id);
-  const [seek, setSeek] = useState<number | null>(null);
+  const [seek, setSeek] = useState<number | null>(seekTo);
   const [actionError, setActionError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const status = meeting?.status;
@@ -34,6 +36,13 @@ export function MeetingView({ id, onChanged, onDeleted }: Props) {
   useEffect(() => {
     if (status) onChanged();
   }, [status, onChanged]);
+
+  // Deep link with ?t=: scroll to that line once the transcript has loaded.
+  const transcript = meeting?.transcript;
+  useEffect(() => {
+    if (seekTo === null || !transcript) return;
+    document.getElementById(`seg-${segmentAt(transcript, seekTo)}`)?.scrollIntoView?.({ block: "center" });
+  }, [seekTo, transcript]);
 
   if (notFound) return <p className="card">This meeting no longer exists.</p>;
   if (!meeting) return error ? <p role="alert" className="error">{error}</p> : <p className="muted">Loading…</p>;

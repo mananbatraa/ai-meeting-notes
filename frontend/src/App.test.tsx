@@ -65,4 +65,70 @@ describe("App", () => {
     render(<App />);
     expect(await screen.findByRole("alert")).toHaveTextContent(/reach the server/);
   });
+
+  it("searches as you type and opens a hit at its moment", async () => {
+    const user = userEvent.setup();
+    const { calls } = mockFetch({
+      "GET /api/config": () => ({ body: config }),
+      "GET /api/meetings": () => ({ body: { items: [], total: 0 } }),
+      "GET /api/search": () => ({
+        body: {
+          query: "agreed",
+          total: 1,
+          items: [
+            {
+              meeting_id: "m-1",
+              meeting_title: "Launch sync",
+              meeting_date: "2026-11-25",
+              kind: "transcript",
+              ref: "2",
+              timestamp_s: 40,
+              snippet: [
+                { text: "Lee: We ", match: false },
+                { text: "agreed", match: true },
+              ],
+            },
+          ],
+        },
+      }),
+      "GET /api/meetings/m-1": () => ({ body: meeting() }),
+    });
+    render(<App />);
+    await user.type(screen.getByRole("searchbox", { name: "Search meetings" }), "agreed");
+    expect(await screen.findByRole("heading", { name: "1 match for “agreed”" })).toBeInTheDocument();
+    expect(window.location.hash).toBe("#/search?q=agreed");
+    // debounced: one request for the whole word, not one per keystroke
+    expect(calls.filter((c) => c.url.startsWith("/api/search"))).toHaveLength(1);
+
+    await user.click(screen.getByRole("button", { name: /Transcript · 0:40/ }));
+    expect(window.location.hash).toBe("#/meetings/m-1?t=40");
+    const active = await screen.findByText("We agreed to launch on the 10th.");
+    expect(active.closest("li")).toHaveAttribute("aria-current", "true");
+  });
+
+  it("restores a search from the URL", async () => {
+    window.location.hash = "#/search?q=launch%20brief";
+    mockFetch({
+      "GET /api/config": () => ({ body: config }),
+      "GET /api/meetings": () => ({ body: { items: [], total: 0 } }),
+      "GET /api/search": () => ({ body: { query: "launch brief", items: [], total: 0 } }),
+    });
+    render(<App />);
+    expect(screen.getByRole("searchbox", { name: "Search meetings" })).toHaveValue("launch brief");
+    expect(await screen.findByRole("heading", { name: "No matches for “launch brief”" })).toBeInTheDocument();
+  });
+
+  it("opens the cross-meeting action items", async () => {
+    const user = userEvent.setup();
+    mockFetch({
+      "GET /api/config": () => ({ body: config }),
+      "GET /api/meetings": () => ({ body: { items: [], total: 0 } }),
+      "GET /api/action-items": () => ({ body: { items: [], total: 0, owners: [] } }),
+    });
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Action items" }));
+    expect(window.location.hash).toBe("#/action-items");
+    expect(await screen.findByText("Nothing open. Nice.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Action items" })).toHaveAttribute("aria-current", "page");
+  });
 });

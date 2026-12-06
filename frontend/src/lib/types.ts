@@ -88,3 +88,49 @@ export interface PublicConfig {
 }
 
 export const TERMINAL_STATUSES: ReadonlySet<JobStatus> = new Set(["completed", "failed"]);
+
+export type SearchKind =
+  | "title"
+  | "summary"
+  | "key_point"
+  | "decision"
+  | "action_item"
+  | "open_question"
+  | "transcript";
+
+export interface SnippetPart {
+  text: string;
+  match: boolean;
+}
+
+export interface SearchHit {
+  meeting_id: string;
+  meeting_title: string;
+  meeting_date: string;
+  kind: SearchKind;
+  ref: string | null;
+  timestamp_s: number | null;
+  snippet: SnippetPart[];
+}
+
+export interface SearchResults {
+  query: string;
+  items: SearchHit[];
+  total: number;
+}
+
+export type ActionItemStatus = "open" | "done" | "all";
+
+/** An action item with the meeting it came from (GET /api/action-items). */
+export interface InboxActionItem extends ActionItem {
+  meeting_id: string;
+  meeting_title: string;
+  meeting_date: string;
+  overdue: boolean;
+}
+
+export interface ActionItemInbox {
+  items: InboxActionItem[];
+  total: number;
+  owners: string[];
+}

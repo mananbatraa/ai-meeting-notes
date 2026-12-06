@@ -1,11 +1,14 @@
 import type {
   ActionItem,
   ActionItemCreate,
+  ActionItemInbox,
+  ActionItemStatus,
   ActionItemPatch,
   MeetingDetail,
   MeetingList,
   MeetingSummary,
   PublicConfig,
+  SearchResults,
 } from "./types";
 
 export class ApiError extends Error {
@@ -118,6 +121,15 @@ export const api = {
       `/api/meetings/${encodeURIComponent(meetingId)}/action-items/${encodeURIComponent(itemId)}`,
       { method: "DELETE" },
     ),
+
+  search: (q: string, limit = 50) =>
+    request<SearchResults>(`/api/search?${new URLSearchParams({ q, limit: String(limit) })}`),
+
+  actionItems: (status: ActionItemStatus = "open", owner?: string) => {
+    const params = new URLSearchParams({ status });
+    if (owner) params.set("owner", owner);
+    return request<ActionItemInbox>(`/api/action-items?${params}`);
+  },
 
   markdown: (id: string) => request<string>(`/api/meetings/${encodeURIComponent(id)}/markdown`),
 };

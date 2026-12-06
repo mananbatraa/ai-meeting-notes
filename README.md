@@ -19,11 +19,20 @@ constrained to a JSON schema and parsed straight into a validated Pydantic model
   timestamps past the end of the recording are cleared instead of trusted.
 - Check action items off, fix an owner or date the model got wrong, add ones it missed;
   filter by owner or hide done items; copy or download the notes as Markdown.
+- **Search every meeting** at once: notes, decisions, action items and transcript lines,
+  ranked by relevance with the matching words highlighted. A hit opens the meeting at
+  that moment in the transcript.
+- **One action item list across all meetings**: overdue first, filter by owner, check
+  items off without opening each meeting.
 - Long meetings (workshops, offsites) are summarised in overlapping parts and merged,
   instead of being truncated or refused.
 - Failed jobs keep their audio and transcript and can be retried; work in flight when the
   server stops is picked up again on restart.
 - Offline demo mode (no API key, no model download) for trying the UI.
+
+| Search across meetings | Action items from every meeting |
+|---|---|
+| ![Search results for "payments sdk": hits grouped by meeting, with the matched words highlighted and a timestamp for transcript lines](docs/search.png) | ![Open action items from three meetings, overdue ones flagged, with an owner filter](docs/action-items.png) |
 
 ## Architecture
 
@@ -37,7 +46,7 @@ flowchart LR
         P -- "1. transcribe" --> W["faster-whisper<br/>(CTranslate2, int8)"]
         P -- "2. extract" --> C["ClaudeExtractor<br/>messages.parse(output_format=MeetingNotes)"]
         C --> G["ground_notes()<br/>drop unsupported owners/dates"]
-        API & P <--> DB[("SQLite<br/>status, transcript, notes")]
+        API & P <--> DB[("SQLite<br/>status, transcript, notes<br/>+ FTS5 search index")]
     end
     C -- "HTTPS" --> Claude["Claude API"]
 ```
@@ -60,6 +69,7 @@ stateDiagram-v2
 | `backend/app/services/transcription.py` | `Transcriber` protocol; faster-whisper implementation, loaded lazily and shared across threads |
 | `backend/app/services/transcript_parser.py` | WebVTT / SRT / `Speaker: text` parsing, and the `[m:ss] Speaker: text` rendering sent to Claude |
 | `backend/app/services/extraction.py` | Prompts, Claude call, map-reduce for long meetings, error mapping, grounding check, offline demo extractor |
+| `backend/app/services/search.py` | FTS5 search index: one document per note item and transcript line, safe query building, BM25 ranking, snippets |
 | `backend/app/services/chunking.py` | Splits long transcripts into overlapping, segment-aligned windows |
 | `backend/app/services/pipeline.py` | Per-meeting state machine and the bounded worker pool |
 | `backend/app/schemas.py` | `MeetingNotes` and friends: the API contract *and* the JSON schema sent to Claude |
@@ -114,6 +124,17 @@ curl -X PATCH -H 'content-type: application/json' -d '{"owner": "Priya", "due_da
   localhost:8000/api/meetings/55ca…/action-items/3f9a…      # fix owner, clear date
 curl -X POST -H 'content-type: application/json' -d '{"task": "Book the retro"}' \
   localhost:8000/api/meetings/55ca…/action-items            # add one the model missed
+```
+
+Search and the cross-meeting action item list:
+
+```bash
+curl 'localhost:8000/api/search?q=payments+sdk'              # words: all must match, prefixes ok
+curl 'localhost:8000/api/search?q="launch+brief"&kind=action_item&kind=decision'   # phrase, filtered
+# {"query":"payments sdk","total":12,"items":[{"meeting_id":"55ca…","kind":"transcript",
+#   "timestamp_s":15.0,"snippet":[{"text":"Sam, can you finish the ","match":false},
+#   {"text":"payments","match":true}, …]}, …]}
+curl 'localhost:8000/api/action-items?status=open&owner=sam'  # overdue first; also returns all owners
 ```
 
 Interactive docs at `http://localhost:8000/docs`.
@@ -189,6 +210,28 @@ flowchart LR
   atomic read-modify-write of the notes JSON under a lock, so concurrent clicks can't
   lose updates (there's a test that fails without the lock). In the UI, checking off is
   optimistic and rolls back if the server refuses.
+- **Search is SQLite FTS5, not a second service.** Each meeting is split into small
+  documents (title, summary, each key point, decision, action item, open question and
+  transcript line) in a plain `search_docs` table, with an external-content FTS5 index
+  kept in sync by triggers. Small documents make BM25 rank a precise line over a long
+  summary that mentions the word once, and each one remembers its timestamp, so a hit can
+  open the transcript at that line. Re-indexing happens in the same transaction as the
+  write, per meeting and per part (an action item edit re-indexes the notes, not a
+  two-hour transcript), and `ON DELETE CASCADE` removes a deleted meeting's documents
+  through an index instead of a scan of the FTS table. Typed queries are rebuilt as
+  quoted prefix terms and phrases, so FTS5 syntax (`NEAR(`, `col:`, a stray `"`) can't
+  raise; highlights come back as `{text, match}` parts that the UI renders as text, never
+  HTML. Existing databases are indexed on startup, and bumping `INDEX_VERSION` rebuilds
+  the index. Porter stemming means "launches" finds "launch".
+  `scripts/bench_search.py` (200 meetings, ~100k documents, one CI-class vCPU):
+
+  | Operation | p50 | p95 |
+  |---|---|---|
+  | Search, rare phrase (1.3k matches) | 15 ms | 22 ms |
+  | Search, common word (39k matches, 40% of documents) | 54 ms | 60 ms |
+  | Edit an action item + re-index that meeting's notes | 2.4 ms | 3.3 ms |
+  | Action item list across all 200 meetings | 8.8 ms | 9.7 ms |
+
 - **Uploads are streamed** to disk in 1 MB chunks with the size limit enforced while
   reading; filenames are reduced to their basename and stored under a random UUID.
 - **Everything external sits behind a protocol** (`Transcriber`, `NotesExtractor`), so
@@ -198,10 +241,10 @@ flowchart LR
 
 | Suite | Count | What it covers |
 |---|---|---|
-| Backend `pytest` | 130 (+2 opt-in) | API end to end through the real queue and SQLite, pipeline failure paths, restart recovery, concurrency, Claude request shape and error mapping (mocked client), long-meeting chunking and map-reduce (part grounding, merge order, failure of one part), action item editing (validation, 404/409, lost-update race), grounding rules, transcript parsing, Markdown export, config |
+| Backend `pytest` | 162 (+2 opt-in) | API end to end through the real queue and SQLite, search (query building incl. FTS5 syntax injection, stemming/prefix/phrase, ranking, kind filter and paging, index kept in sync through edits/transcript updates/deletes, startup backfill and version rebuild, FTS integrity check after churn), cross-meeting action items (sort, overdue, owner/status filters), pipeline failure paths, restart recovery, concurrency, Claude request shape and error mapping (mocked client), long-meeting chunking and map-reduce (part grounding, merge order, failure of one part), action item editing (validation, 404/409, lost-update race), grounding rules, transcript parsing, Markdown export, config |
 | Real Whisper (CI) | 2 | faster-whisper can decode audio with the pinned PyAV; `tiny.en` transcribes speech synthesised by `espeak-ng`. Run with `uv sync --extra whisper && AMN_RUN_WHISPER=1 uv run pytest -m whisper` |
-| Frontend `vitest` | 63 | API client, upload validation and submission, polling with fake timers, retry/delete, owner filter, transcript jump, routing, action item check-off (optimistic + rollback), edit/add/remove |
-| Playwright e2e | 3 | Real backend (demo mode, real queue and SQLite) behind the Vite dev server in Chromium: upload a recording, check off/edit/add/remove action items, reload to prove they persisted, Markdown download reflects the edits; paste and delete; deep links and the back button |
+| Frontend `vitest` | 94 | Search results (grouping by meeting, highlights rendered as text, stale answers dropped), cross-meeting action items (filters, check-off with rollback), hash routes incl. `?t=` deep links, debounced search-as-you-type, API client, upload validation and submission, polling with fake timers, retry/delete, owner filter, transcript jump, routing, action item check-off (optimistic + rollback), edit/add/remove |
+| Playwright e2e | 5 | Search as you type, open a hit at its transcript line, back button restores the results, phrase search; check off an item from the cross-meeting list and see it under Done after a reload; Real backend (demo mode, real queue and SQLite) behind the Vite dev server in Chromium: upload a recording, check off/edit/add/remove action items, reload to prove they persisted, Markdown download reflects the edits; paste and delete; deep links and the back button |
 
 ```bash
 cd backend && uv run pytest && uv run ruff check . && uv run mypy

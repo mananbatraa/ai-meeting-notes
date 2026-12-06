@@ -2,6 +2,27 @@
 
 Handoff notes between build sessions.
 
+## Improvement run (2026-12-06): search and a cross-meeting action item list
+
+- `GET /api/search`: SQLite FTS5 over every meeting (`services/search.py`). One
+  `search_docs` row per title/summary/key point/decision/action item/open question/
+  transcript line, external-content FTS5 index synced by triggers, porter stemming,
+  BM25, highlighted snippets as `{text, match}` parts, `kind` filter, paging. Re-indexed
+  in the write's transaction, per meeting and per part; deletes cascade. Startup backfill
+  for old databases; bump `INDEX_VERSION` to rebuild. Queries are rebuilt as quoted
+  prefix terms / phrases so FTS5 syntax can't raise.
+- `GET /api/action-items`: every meeting's items, overdue first, `status` and `owner`
+  filters, `owners` facet. CORS now allows PATCH (was missing).
+- UI: sidebar search box (debounced, history-replacing), results grouped by meeting,
+  hit opens `#/meetings/{id}?t=SECONDS` at that transcript line; "Action items" page
+  with check-off (optimistic + rollback). Screenshots `docs/search.png`,
+  `docs/action-items.png`.
+- `backend/scripts/bench_search.py`: 100k documents, search p50 15-54 ms.
+- Tests: backend 162 passed (+2 opt-in Whisper), frontend 94 vitest, 5 Playwright.
+
+Next ideas: semantic search (embeddings) blended with BM25; "my items" view by
+signed-in user once there are accounts; reminders/ICS export for due dates.
+
 ## Status (2026-11-25, 10:40 PM final run) — slot finished
 
 **Done this run (final polish)**
