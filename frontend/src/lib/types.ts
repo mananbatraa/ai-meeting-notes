@@ -119,6 +119,29 @@ export interface SearchResults {
   total: number;
 }
 
+/** One passage the answer could cite (POST /api/ask). */
+export interface AskSource {
+  n: number;
+  meeting_id: string;
+  meeting_title: string;
+  meeting_date: string;
+  kind: SearchKind;
+  ref: string | null;
+  timestamp_s: number | null;
+  /** Transcript windows are "[m:ss] Speaker: text" lines. */
+  text: string;
+  cited: boolean;
+}
+
+export interface AskAnswer {
+  question: string;
+  /** Answer text with [n] citation markers. */
+  answer: string;
+  answerable: boolean;
+  citations: number[];
+  sources: AskSource[];
+}
+
 export type ActionItemStatus = "open" | "done" | "all";
 
 /** An action item with the meeting it came from (GET /api/action-items). */

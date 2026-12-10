@@ -13,6 +13,9 @@ describe("routes", () => {
     ["#/search?q=launch%20brief", { page: "search", q: "launch brief" }],
     ["#/search", { page: "search", q: "" }],
     ["#/action-items", { page: "action-items" }],
+    ["#/ask", { page: "ask", q: "", meeting: null }],
+    ["#/ask?q=who%20owns%20it%3F&meeting=m-1", { page: "ask", q: "who owns it?", meeting: "m-1" }],
+    ["#/ask?q=x&meeting=", { page: "ask", q: "x", meeting: null }],
   ])("parses %s", (hash, route) => {
     expect(parseHash(hash)).toEqual(route);
   });
@@ -23,6 +26,8 @@ describe("routes", () => {
     { page: "meeting", id: "m-1", t: 0 },
     { page: "search", q: 'a "b" & c?' },
     { page: "action-items" },
+    { page: "ask", q: "", meeting: null },
+    { page: "ask", q: 'when is the "launch" & why?', meeting: "m-2" },
   ])("round-trips %o", (route) => {
     expect(parseHash(`#${toHash(route)}`)).toEqual(route);
   });

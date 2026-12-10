@@ -128,7 +128,8 @@ button.link.danger { color: var(--danger); }
 /* search and the cross-meeting action item list */
 .search-box { margin: 0.75rem 0 0; }
 .search-box input { width: 100%; border: 1px solid var(--border); border-radius: 8px; padding: 0.45rem 0.6rem; background: var(--bg); }
-.nav { display: flex; gap: 0.5rem; margin: 0.75rem 0 1rem; }
+.nav { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.75rem 0 1rem; }
+.nav button.primary { flex-basis: 100%; }
 .nav button { flex: 1; white-space: nowrap; padding: 0.4rem 0.5rem; }
 .nav [aria-current="page"] { border-color: var(--accent); color: var(--accent); }
 .search-group h3 { margin-bottom: 0; }
@@ -141,3 +142,19 @@ button.hit:hover { background: var(--bg); }
 .tag.overdue { color: var(--danger); border-color: var(--danger); }
 .overdue-count { color: var(--danger); }
 .table-tools .tabs { margin-bottom: 0; }
+
+/* ask your meetings */
+.ask-form { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+.ask-form input { flex: 1 1 18rem; min-width: 0; border: 1px solid var(--border); border-radius: 8px; padding: 0.5rem 0.65rem; background: var(--bg); }
+.ask-form select { flex: 0 1 14rem; min-width: 0; }
+.examples { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 0.3rem; }
+.examples button.link { font-size: 0.9rem; padding: 0; text-align: left; }
+.answer { border-left: 4px solid var(--accent); }
+.answer.unanswered { border-left-color: var(--border); }
+.answer-text { margin: 0; line-height: 1.6; }
+button.cite { font-size: 0.72rem; line-height: 1; vertical-align: super; padding: 0.1rem 0.35rem; margin: 0 0.1rem; border-radius: 999px; border-color: var(--accent); color: var(--accent); }
+button.cite:hover { background: var(--accent); color: var(--accent-text); }
+.sources { list-style: none; padding: 0; margin: 0.25rem 0 1rem; }
+.source { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 0.5rem; background: var(--surface); }
+.source-text { white-space: pre-wrap; font-size: 0.9rem; }
+.other-sources { margin-top: 0.5rem; }

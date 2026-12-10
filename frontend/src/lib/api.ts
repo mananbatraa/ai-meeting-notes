@@ -4,6 +4,7 @@ import type {
   ActionItemInbox,
   ActionItemStatus,
   ActionItemPatch,
+  AskAnswer,
   MeetingDetail,
   MeetingList,
   MeetingSummary,
@@ -124,6 +125,13 @@ export const api = {
 
   search: (q: string, limit = 50) =>
     request<SearchResults>(`/api/search?${new URLSearchParams({ q, limit: String(limit) })}`),
+
+  ask: (question: string, meetingId: string | null = null) =>
+    request<AskAnswer>("/api/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question, meeting_id: meetingId }),
+    }),
 
   actionItems: (status: ActionItemStatus = "open", owner?: string) => {
     const params = new URLSearchParams({ status });

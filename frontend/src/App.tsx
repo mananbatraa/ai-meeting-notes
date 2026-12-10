@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ActionItemsInbox } from "./components/ActionItemsInbox";
+import { AskPanel } from "./components/AskPanel";
 import { MeetingList } from "./components/MeetingList";
 import { MeetingView } from "./components/MeetingView";
 import { SearchResults } from "./components/SearchResults";
@@ -93,6 +94,13 @@ export default function App() {
           </button>
           <button
             type="button"
+            aria-current={route.page === "ask" ? "page" : undefined}
+            onClick={() => go({ page: "ask", q: "", meeting: null })}
+          >
+            Ask
+          </button>
+          <button
+            type="button"
             aria-current={route.page === "action-items" ? "page" : undefined}
             onClick={() => go({ page: "action-items" })}
           >
@@ -126,6 +134,15 @@ export default function App() {
           />
         ) : route.page === "search" ? (
           <SearchResults query={route.q} onOpen={select} />
+        ) : route.page === "ask" ? (
+          <AskPanel
+            key={`${route.meeting ?? ""}|${route.q}`}
+            question={route.q}
+            meetingId={route.meeting}
+            meetings={meetings.items}
+            onAsk={(q, meeting) => go({ page: "ask", q, meeting })}
+            onOpen={select}
+          />
         ) : route.page === "action-items" ? (
           <ActionItemsInbox onOpen={select} />
         ) : (
