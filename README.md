@@ -22,6 +22,9 @@ constrained to a JSON schema and parsed straight into a validated Pydantic model
 - **Search every meeting** at once: notes, decisions, action items and transcript lines,
   ranked by relevance with the matching words highlighted. A hit opens the meeting at
   that moment in the transcript.
+- **Ask your meetings** a question ("What did we decide about the launch date?") and get
+  a short answer where every claim cites the note or transcript lines it came from; a
+  citation opens that meeting at that moment. If the meetings don't say, it says so.
 - **One action item list across all meetings**: overdue first, filter by owner, check
   items off without opening each meeting.
 - Long meetings (workshops, offsites) are summarised in overlapping parts and merged,
@@ -33,6 +36,8 @@ constrained to a JSON schema and parsed straight into a validated Pydantic model
 | Search across meetings | Action items from every meeting |
 |---|---|
 | ![Search results for "payments sdk": hits grouped by meeting, with the matched words highlighted and a timestamp for transcript lines](docs/search.png) | ![Open action items from three meetings, overdue ones flagged, with an owner filter](docs/action-items.png) |
+
+![Ask your meetings: a question, an answer with numbered citation chips, and the cited key point and transcript lines below it (offline demo answerer shown)](docs/ask.png)
 
 ## Architecture
 
@@ -70,6 +75,7 @@ stateDiagram-v2
 | `backend/app/services/transcript_parser.py` | WebVTT / SRT / `Speaker: text` parsing, and the `[m:ss] Speaker: text` rendering sent to Claude |
 | `backend/app/services/extraction.py` | Prompts, Claude call, map-reduce for long meetings, error mapping, grounding check, offline demo extractor |
 | `backend/app/services/search.py` | FTS5 search index: one document per note item and transcript line, safe query building, BM25 ranking, snippets |
+| `backend/app/services/ask.py` | Ask your meetings: question -> BM25 passage retrieval (per-meeting cap, transcript windows), Claude answer with `[n]` citations, citation grounding, offline demo answerer |
 | `backend/app/services/chunking.py` | Splits long transcripts into overlapping, segment-aligned windows |
 | `backend/app/services/pipeline.py` | Per-meeting state machine and the bounded worker pool |
 | `backend/app/schemas.py` | `MeetingNotes` and friends: the API contract *and* the JSON schema sent to Claude |
@@ -137,6 +143,17 @@ curl 'localhost:8000/api/search?q="launch+brief"&kind=action_item&kind=decision'
 curl 'localhost:8000/api/action-items?status=open&owner=sam'  # overdue first; also returns all owners
 ```
 
+Ask a question (optionally `"meeting_id"` to ask about one meeting):
+
+```bash
+curl -X POST -H 'content-type: application/json' \
+  -d '{"question": "Who is doing the payments SDK upgrade?"}' localhost:8000/api/ask
+# {"answer":"Sam, by Friday; it blocks the Android release [1][2].","answerable":true,
+#  "citations":[1,2],"sources":[{"n":1,"meeting_title":"Mobile launch weekly sync",
+#  "kind":"action_item","timestamp_s":15.0,"text":"Finish the payments SDK upgrade (Sam)",
+#  "cited":true}, …]}
+```
+
 Interactive docs at `http://localhost:8000/docs`.
 
 ### Configuration
@@ -148,6 +165,7 @@ All settings are environment variables (see [`backend/.env.example`](backend/.en
 | `ANTHROPIC_API_KEY` | | Required when `AMN_EXTRACTOR=claude` |
 | `AMN_CLAUDE_MODEL` | `claude-opus-5-5` | |
 | `AMN_CLAUDE_EFFORT` | `medium` | `low` … `max`; higher is slower and more careful |
+| `AMN_ASK_EFFORT` / `AMN_ASK_MAX_SOURCES` | `low` / `12` | Effort for "Ask your meetings" answers; passages sent per question |
 | `AMN_WHISPER_MODEL` | `base` | Any faster-whisper model name |
 | `AMN_WHISPER_DEVICE` / `AMN_WHISPER_COMPUTE_TYPE` | `auto` / `int8` | `cuda` + `float16` on a GPU |
 | `AMN_MAX_UPLOAD_MB` | `200` | |
@@ -232,6 +250,19 @@ flowchart LR
   | Edit an action item + re-index that meeting's notes | 2.4 ms | 3.3 ms |
   | Action item list across all 200 meetings | 8.8 ms | 9.7 ms |
 
+- **Ask your meetings is RAG on the search index, with citations that are checked.**
+  No embeddings service: the question's content words (stop words dropped) become an
+  FTS5 `OR` query ranked by BM25 over the same per-line documents search uses. At most 4
+  passages per meeting (so one long meeting can't crowd out the rest), and a transcript
+  hit is widened to the line before and after, because "I will." means nothing without
+  the question it answers; overlapping windows merge, up to 7 lines. Claude gets the
+  numbered passages (meeting, date, kind and timestamp as tag attributes, which can't
+  break out of the tag) and returns `{answerable, answer}` through structured outputs,
+  with `[n]` after each claim. Then the answer is grounded like the notes: citations of
+  passages that weren't sent are removed, and an answer that says it is supported but
+  cites nothing valid is withheld and replaced by "couldn't find it". A question with no
+  matching passage never reaches the model. Retrieval over the 100k-document benchmark
+  index takes ~57 ms p50, small next to the model call.
 - **Uploads are streamed** to disk in 1 MB chunks with the size limit enforced while
   reading; filenames are reduced to their basename and stored under a random UUID.
 - **Everything external sits behind a protocol** (`Transcriber`, `NotesExtractor`), so
@@ -241,10 +272,10 @@ flowchart LR
 
 | Suite | Count | What it covers |
 |---|---|---|
-| Backend `pytest` | 162 (+2 opt-in) | API end to end through the real queue and SQLite, search (query building incl. FTS5 syntax injection, stemming/prefix/phrase, ranking, kind filter and paging, index kept in sync through edits/transcript updates/deletes, startup backfill and version rebuild, FTS integrity check after churn), cross-meeting action items (sort, overdue, owner/status filters), pipeline failure paths, restart recovery, concurrency, Claude request shape and error mapping (mocked client), long-meeting chunking and map-reduce (part grounding, merge order, failure of one part), action item editing (validation, 404/409, lost-update race), grounding rules, transcript parsing, Markdown export, config |
+| Backend `pytest` | 203 (+2 opt-in) | API end to end through the real queue and SQLite, ask your meetings (question -> FTS5 query incl. syntax injection, transcript windows and merging, per-meeting cap, notes vs titles, clipping, citation grounding table, Claude request shape and stop reasons, error mapping to 502/503, scoping to one meeting, no model call without passages, demo mode end to end), search (query building incl. FTS5 syntax injection, stemming/prefix/phrase, ranking, kind filter and paging, index kept in sync through edits/transcript updates/deletes, startup backfill and version rebuild, FTS integrity check after churn), cross-meeting action items (sort, overdue, owner/status filters), pipeline failure paths, restart recovery, concurrency, Claude request shape and error mapping (mocked client), long-meeting chunking and map-reduce (part grounding, merge order, failure of one part), action item editing (validation, 404/409, lost-update race), grounding rules, transcript parsing, Markdown export, config |
 | Real Whisper (CI) | 2 | faster-whisper can decode audio with the pinned PyAV; `tiny.en` transcribes speech synthesised by `espeak-ng`. Run with `uv sync --extra whisper && AMN_RUN_WHISPER=1 uv run pytest -m whisper` |
-| Frontend `vitest` | 94 | Search results (grouping by meeting, highlights rendered as text, stale answers dropped), cross-meeting action items (filters, check-off with rollback), hash routes incl. `?t=` deep links, debounced search-as-you-type, API client, upload validation and submission, polling with fake timers, retry/delete, owner filter, transcript jump, routing, action item check-off (optimistic + rollback), edit/add/remove |
-| Playwright e2e | 5 | Search as you type, open a hit at its transcript line, back button restores the results, phrase search; check off an item from the cross-meeting list and see it under Done after a reload; Real backend (demo mode, real queue and SQLite) behind the Vite dev server in Chromium: upload a recording, check off/edit/add/remove action items, reload to prove they persisted, Markdown download reflects the edits; paste and delete; deep links and the back button |
+| Frontend `vitest` | 105 | Ask page (citation chips open the cited moment, cited vs other sources, scope select only lists finished meetings, unanswerable and error states, `#/ask?q=&meeting=` routes), search results (grouping by meeting, highlights rendered as text, stale answers dropped), cross-meeting action items (filters, check-off with rollback), hash routes incl. `?t=` deep links, debounced search-as-you-type, API client, upload validation and submission, polling with fake timers, retry/delete, owner filter, transcript jump, routing, action item check-off (optimistic + rollback), edit/add/remove |
+| Playwright e2e | 6 | Ask a question, the question survives a reload, a transcript source opens the meeting at that line, an unrelated question gets "couldn't find it"; search as you type, open a hit at its transcript line, back button restores the results, phrase search; check off an item from the cross-meeting list and see it under Done after a reload; Real backend (demo mode, real queue and SQLite) behind the Vite dev server in Chromium: upload a recording, check off/edit/add/remove action items, reload to prove they persisted, Markdown download reflects the edits; paste and delete; deep links and the back button |
 
 ```bash
 cd backend && uv run pytest && uv run ruff check . && uv run mypy

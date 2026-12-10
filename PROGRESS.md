@@ -2,6 +2,27 @@
 
 Handoff notes between build sessions.
 
+## Improvement run (2026-12-10): ask your meetings (cited answers)
+
+- `POST /api/ask {question, meeting_id?}` (`services/ask.py`): RAG over the existing FTS5
+  index. Question content words (stop words dropped) -> FTS5 OR query, BM25, titles
+  skipped, max 4 passages per meeting (k when scoped), transcript hits widened +-1 line,
+  overlapping windows merged up to 7 lines, passages clipped at 1500 chars. Claude answers
+  with structured output `AnswerDraft {answerable, answer}` and `[n]` citations
+  (`AMN_ASK_EFFORT`, default low; `AMN_ASK_MAX_SOURCES`, default 12). `ground_answer`
+  drops citations of unknown sources and withholds a "supported" answer with no valid
+  citation. No passages -> no model call. Errors: retryable -> 503, else 502.
+  Claude error mapping factored into `extraction.claude_errors()`.
+- Demo mode uses `FakeAnswerer` (quotes the top two passages, cited).
+- UI: "Ask" nav page (`#/ask?q=&meeting=`), scope select (finished meetings), citation
+  chips and source cards open the meeting at the cited moment. Screenshot `docs/ask.png`.
+- Bench: ask retrieval ~57 ms p50 on the 100k-document index (`bench_search.py`).
+- Fixed a flaky e2e assertion (priority tag text case in the inbox test).
+- Tests: backend 203 passed (+2 opt-in Whisper), frontend 105 vitest, 6 Playwright.
+
+Next ideas: stream the answer (SSE); follow-up questions with chat history; hybrid
+semantic retrieval once an embedder is available.
+
 ## Improvement run (2026-12-06): search and a cross-meeting action item list
 
 - `GET /api/search`: SQLite FTS5 over every meeting (`services/search.py`). One

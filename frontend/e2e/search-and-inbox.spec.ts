@@ -61,7 +61,7 @@ test("check off an action item from the cross-meeting list", async ({ page }) =>
   await expect(rows).toContainText(Array(await rows.count()).fill("Sam"));
 
   const first = rows.first();
-  const task = (await first.locator("td.task").innerText()).replace(/ high$/, "");
+  const task = (await first.locator("td.task").innerText()).replace(/\s+high$/i, "");
   await first.getByRole("checkbox").check();
   await expect(first).toHaveClass(/done/);
 
