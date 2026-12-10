@@ -14,6 +14,7 @@ from .api.deps import AppContainer
 from .api.routes import router
 from .config import Settings, get_settings
 from .db import Database, MeetingRepository
+from .services.ask import Answerer, build_answerer
 from .services.extraction import NotesExtractor, build_extractor
 from .services.pipeline import JobQueue, MeetingProcessor
 from .services.transcription import Transcriber, build_transcriber
@@ -26,6 +27,7 @@ def create_app(
     *,
     transcriber: Transcriber | None = None,
     extractor: NotesExtractor | None = None,
+    answerer: Answerer | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
 
@@ -41,7 +43,9 @@ def create_app(
             delete_audio=settings.delete_audio_after_processing,
         )
         queue = JobQueue(processor, workers=settings.worker_concurrency)
-        app.state.container = AppContainer(settings=settings, repo=repo, queue=queue)
+        app.state.container = AppContainer(
+            settings=settings, repo=repo, queue=queue, answerer=answerer or build_answerer(settings)
+        )
         resumed = queue.resume()
         if resumed:
             log.info("re-queued %d meetings left in flight by a previous run", resumed)

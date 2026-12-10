@@ -27,6 +27,7 @@ from .schemas import (
     StoredNotes,
     Transcript,
 )
+from .services import ask as qa
 from .services import search as fts
 
 log = logging.getLogger(__name__)
@@ -292,6 +293,28 @@ class MeetingRepository:
                     )
                 )
             return SearchResults(query=query, items=items, total=total)
+
+    def exists(self, meeting_id: str) -> bool:
+        with self.db.session() as s:
+            return s.get(Meeting, meeting_id) is not None
+
+    def retrieve_passages(
+        self, question: str, *, meeting_id: str | None = None, k: int = 12
+    ) -> list[qa.Passage]:
+        """Best passages for a question across meetings (or in one), labelled with their meeting."""
+        if not self.db.search_enabled:
+            return []
+        with self.db.session() as s:
+            passages = qa.retrieve(s.connection(), question, meeting_id=meeting_id, k=k)
+            rows = s.execute(
+                select(Meeting.id, Meeting.title, Meeting.filename, Meeting.meeting_date).where(
+                    Meeting.id.in_({p.meeting_id for p in passages})
+                )
+            ).all()
+        meta = {r.id: (r.title or r.filename, r.meeting_date.isoformat()) for r in rows}
+        for p in passages:
+            p.meeting_title, p.meeting_date = meta[p.meeting_id]
+        return passages
 
     def action_items(
         self,

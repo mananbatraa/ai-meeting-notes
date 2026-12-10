@@ -12,7 +12,9 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import re
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -62,6 +64,25 @@ class ExtractionError(RuntimeError):
     def __init__(self, message: str, *, retryable: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+
+
+@contextmanager
+def claude_errors() -> Iterator[None]:
+    """Map Claude API exceptions to ``ExtractionError`` (retryable for transient ones)."""
+    try:
+        yield
+    except anthropic.RateLimitError as e:
+        raise ExtractionError("Claude API rate limit reached", retryable=True) from e
+    except anthropic.AuthenticationError as e:
+        raise ExtractionError("Claude API key is missing or invalid") from e
+    except anthropic.BadRequestError as e:
+        raise ExtractionError(f"Claude API rejected the request: {e.message}") from e
+    except anthropic.APIStatusError as e:
+        raise ExtractionError(
+            f"Claude API error (HTTP {e.status_code})", retryable=e.status_code >= 500
+        ) from e
+    except anthropic.APIConnectionError as e:
+        raise ExtractionError("could not reach the Claude API", retryable=True) from e
 
 
 class NotesExtractor(Protocol):
@@ -178,7 +199,7 @@ class ClaudeExtractor:
         )
 
     def _call(self, system: str, user_message: str) -> MeetingNotes:
-        try:
+        with claude_errors():
             response = self.client.beta.messages.parse(
                 model=self.model,
                 max_tokens=self.max_tokens,
@@ -189,18 +210,6 @@ class ClaudeExtractor:
                 betas=[FALLBACK_BETA],
                 fallbacks="default",
             )
-        except anthropic.RateLimitError as e:
-            raise ExtractionError("Claude API rate limit reached", retryable=True) from e
-        except anthropic.AuthenticationError as e:
-            raise ExtractionError("Claude API key is missing or invalid") from e
-        except anthropic.BadRequestError as e:
-            raise ExtractionError(f"Claude API rejected the request: {e.message}") from e
-        except anthropic.APIStatusError as e:
-            raise ExtractionError(
-                f"Claude API error (HTTP {e.status_code})", retryable=e.status_code >= 500
-            ) from e
-        except anthropic.APIConnectionError as e:
-            raise ExtractionError("could not reach the Claude API", retryable=True) from e
 
         if response.stop_reason == "refusal":
             raise ExtractionError("Claude declined to summarise this transcript")

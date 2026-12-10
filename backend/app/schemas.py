@@ -226,6 +226,33 @@ class SearchResults(BaseModel):
     total: int
 
 
+class AskIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=500)
+    meeting_id: str | None = Field(default=None, description="Ask about one meeting instead of all.")
+
+
+class AskSource(BaseModel):
+    n: int = Field(description="The number the answer cites as [n].")
+    meeting_id: str
+    meeting_title: str
+    meeting_date: dt.date
+    kind: str = Field(description="Same kinds as search hits.")
+    ref: str | None = None
+    timestamp_s: float | None = Field(default=None, description="Where to open the meeting.")
+    text: str = Field(description="The passage the model saw (transcript lines are [m:ss] prefixed).")
+    cited: bool
+
+
+class AskAnswer(BaseModel):
+    question: str
+    answer: str = Field(description="Answer text with [n] citation markers.")
+    answerable: bool = Field(description="False when the meetings don't contain the answer.")
+    citations: list[int] = Field(description="Cited source numbers, in order of first use.")
+    sources: list[AskSource] = Field(description="Every passage the model was given, best first.")
+
+
 class ActionItemStatus(StrEnum):
     open = "open"
     done = "done"

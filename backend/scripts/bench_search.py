@@ -99,6 +99,10 @@ def main() -> None:
     for q in ["payments", "budget review", '"security audit"', "lat"]:
         print(f"search {q!r:20} {timed(lambda q=q: repo.search(q))}   {repo.search(q).total} matches")
 
+    for q in ["Who owns the payments migration?", "What did we decide about the vendor contract?"]:
+        n = len(repo.retrieve_passages(q))
+        print(f"ask retrieval {q[:34]!r:36} {timed(lambda q=q: repo.retrieve_passages(q))}   {n} passages")
+
     def toggle(n: StoredNotes) -> None:
         n.action_items[0] = n.action_items[0].model_copy(update={"done": not n.action_items[0].done})
 

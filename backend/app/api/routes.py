@@ -17,6 +17,9 @@ from ..schemas import (
     ActionItemInbox,
     ActionItemPatch,
     ActionItemStatus,
+    AskAnswer,
+    AskIn,
+    AskSource,
     JobStatus,
     MeetingDetail,
     MeetingList,
@@ -26,7 +29,9 @@ from ..schemas import (
     TrackedActionItem,
     TranscriptIn,
 )
+from ..services.ask import ask
 from ..services.export import to_markdown
+from ..services.extraction import ExtractionError
 from ..services.pipeline import IN_FLIGHT
 from ..services.search import DocKind
 from ..services.transcript_parser import parse_transcript
@@ -261,6 +266,47 @@ def search_meetings(
 ) -> SearchResults:
     """Search every meeting's notes and transcript, best match first, with highlighted snippets."""
     return c.repo.search(q, kinds=frozenset(kind) if kind else None, limit=limit, offset=offset)
+
+
+@router.post("/ask", response_model=AskAnswer)
+def ask_meetings(c: Container, body: AskIn) -> AskAnswer:
+    """Answer a question from your meetings, citing the notes and transcript lines it used.
+
+    Retrieves the best passages (BM25), asks Claude to answer only from them with ``[n]``
+    citations, then drops citations to passages it was not given. ``answerable`` is false
+    when the meetings don't say.
+    """
+    if body.meeting_id is not None and not c.repo.exists(body.meeting_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "meeting not found")
+    passages = c.repo.retrieve_passages(
+        body.question, meeting_id=body.meeting_id, k=c.settings.ask_max_sources
+    )
+    try:
+        result = ask(c.answerer, body.question, passages)
+    except ExtractionError as e:
+        code = status.HTTP_503_SERVICE_UNAVAILABLE if e.retryable else status.HTTP_502_BAD_GATEWAY
+        raise HTTPException(code, str(e)) from e
+    cited = set(result.citations)
+    return AskAnswer(
+        question=body.question,
+        answer=result.answer,
+        answerable=result.answerable,
+        citations=result.citations,
+        sources=[
+            AskSource(
+                n=n,
+                meeting_id=p.meeting_id,
+                meeting_title=p.meeting_title,
+                meeting_date=dt.date.fromisoformat(p.meeting_date),
+                kind=p.kind.value,
+                ref=p.ref,
+                timestamp_s=p.timestamp_s,
+                text=p.text,
+                cited=n in cited,
+            )
+            for n, p in enumerate(passages, start=1)
+        ],
+    )
 
 
 @router.get("/action-items", response_model=ActionItemInbox)
