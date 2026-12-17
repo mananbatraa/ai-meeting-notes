@@ -62,36 +62,78 @@ function SourceCard({ source, onOpen }: { source: AskSource; onOpen: Props["onOp
   );
 }
 
-function AnswerText({ result, onOpen }: { result: AskAnswer; onOpen: Props["onOpen"] }) {
-  const byN = new Map(result.sources.map((s) => [s.n, s]));
-  const nodes: ReactNode[] = splitCitations(result.answer).map((part, i) => {
+/** Text still being written can end mid-citation ("due Friday [1"): hold that back. */
+export function withoutPartialCitation(text: string): string {
+  return text.replace(/\[\d*$/, "");
+}
+
+function AnswerText({
+  answer,
+  sources,
+  onOpen,
+  writing = false,
+}: {
+  answer: string;
+  sources: readonly AskSource[];
+  onOpen: Props["onOpen"];
+  writing?: boolean;
+}) {
+  const byN = new Map(sources.map((s) => [s.n, s]));
+  const nodes: ReactNode[] = splitCitations(answer).map((part, i) => {
     if (typeof part === "string") return <span key={i}>{part}</span>;
     const source = byN.get(part);
     return source ? <Citation key={i} source={source} onOpen={onOpen} /> : null;
   });
-  return <p className="answer-text">{nodes}</p>;
+  return (
+    <p className="answer-text">
+      {nodes}
+      {writing && <span className="caret" aria-hidden="true" />}
+    </p>
+  );
 }
 
-type State = { key: string; result: AskAnswer | null; error: string | null };
+/**
+ * One question's progress: retrieval done (`sources`), answer text arriving (`text`),
+ * then the grounded `result`, which replaces the streamed text, or an `error`.
+ */
+type State = {
+  key: string;
+  sources: AskSource[] | null;
+  text: string;
+  result: AskAnswer | null;
+  error: string | null;
+};
+
+const EMPTY: State = { key: "", sources: null, text: "", result: null, error: null };
 
 export function AskPanel({ question, meetingId, meetings, onAsk, onOpen }: Props) {
   const [draft, setDraft] = useState(question);
   const [scope, setScope] = useState<string>(meetingId ?? "");
-  const [state, setState] = useState<State>({ key: "", result: null, error: null });
+  const [state, setState] = useState<State>(EMPTY);
   const q = question.trim();
   const key = `${meetingId ?? ""}\n${q}`;
 
   // The URL is the source of truth: asking writes it, and this runs the question in it.
+  // The answer streams in; asking something else (or leaving) aborts the request, which
+  // also stops the model on the server.
   useEffect(() => {
     if (!q) return;
-    let current = true;
-    api.ask(q, meetingId).then(
-      (result) => current && setState({ key, result, error: null }),
-      (e: unknown) => current && setState({ key, result: null, error: e instanceof Error ? e.message : String(e) }),
-    );
-    return () => {
-      current = false;
-    };
+    const controller = new AbortController();
+    const mine = (update: (s: State) => State) => setState((s) => (s.key === key ? update(s) : s));
+    api
+      .askStream(q, meetingId, {
+        signal: controller.signal,
+        onSources: (sources) => setState({ ...EMPTY, key, sources }),
+        onDelta: (text) => mine((s) => ({ ...s, text: s.text + text })),
+      })
+      .then(
+        (result) => setState({ ...EMPTY, key, sources: result.sources, text: result.answer, result }),
+        (e: unknown) => {
+          if (controller.signal.aborted) return;
+          setState({ ...EMPTY, key, error: e instanceof Error ? e.message : String(e) });
+        },
+      );
+    return () => controller.abort();
   }, [q, meetingId, key]);
 
   const submit = (text: string) => {
@@ -101,6 +143,7 @@ export function AskPanel({ question, meetingId, meetings, onAsk, onOpen }: Props
 
   const fresh = state.key === key;
   const result = fresh ? state.result : null;
+  const writing = fresh && !result && !state.error && state.sources !== null ? state.sources : null;
   const cited = result ? result.citations.map((n) => result.sources.find((s) => s.n === n)).filter((s) => s !== undefined) : [];
   const others = result ? result.sources.filter((s) => !s.cited) : [];
   const ready = meetings.filter((m) => m.status === "completed");
@@ -165,6 +208,19 @@ export function AskPanel({ question, meetingId, meetings, onAsk, onOpen }: Props
       )}
 
       {q && !fresh && <p className="muted">Reading your meetings…</p>}
+      {writing && (
+        <article className="card answer" aria-label="Answer" aria-busy="true">
+          {state.text ? (
+            <AnswerText answer={withoutPartialCitation(state.text)} sources={writing} onOpen={onOpen} writing />
+          ) : (
+            <p className="muted">
+              {writing.length === 0
+                ? "Reading your meetings…"
+                : `Reading ${writing.length} ${writing.length === 1 ? "passage" : "passages"}…`}
+            </p>
+          )}
+        </article>
+      )}
       {fresh && state.error && (
         <p role="alert" className="error">
           {state.error}
@@ -173,7 +229,7 @@ export function AskPanel({ question, meetingId, meetings, onAsk, onOpen }: Props
       {result && (
         <>
           <article className={`card answer${result.answerable ? "" : " unanswered"}`} aria-label="Answer">
-            <AnswerText result={result} onOpen={onOpen} />
+            <AnswerText answer={result.answer} sources={result.sources} onOpen={onOpen} />
             {!result.answerable && result.sources.length === 0 && (
               <p className="muted small">No meeting mentions those words. Try other words, or search instead.</p>
             )}

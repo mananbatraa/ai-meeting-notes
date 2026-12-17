@@ -5,12 +5,14 @@ import type {
   ActionItemStatus,
   ActionItemPatch,
   AskAnswer,
+  AskSource,
   MeetingDetail,
   MeetingList,
   MeetingSummary,
   PublicConfig,
   SearchResults,
 } from "./types";
+import { SseParser } from "./sse";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -41,11 +43,12 @@ function errorMessage(body: unknown, fallback: string): string {
   return fallback;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function send(path: string, init?: RequestInit): Promise<Response> {
   let res: Response;
   try {
     res = await fetch(`${BASE}${path}`, init);
-  } catch {
+  } catch (e) {
+    if (init?.signal?.aborted) throw e;
     throw new ApiError(0, "Could not reach the server. Is the backend running?");
   }
   if (!res.ok) {
@@ -57,9 +60,78 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new ApiError(res.status, errorMessage(body, `Request failed (HTTP ${res.status})`));
   }
+  return res;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await send(path, init);
   if (res.status === 204) return undefined as T;
   const type = res.headers.get("content-type") ?? "";
   return (type.includes("application/json") ? res.json() : res.text()) as Promise<T>;
+}
+
+export interface AskStreamHandlers {
+  /** Every passage the model will read, before it starts writing. */
+  onSources?: (sources: AskSource[]) => void;
+  /** The next piece of answer text (citations not yet checked). */
+  onDelta?: (text: string) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * POST /api/ask/stream and read its server-sent events as they arrive. Resolves with the
+ * grounded answer (which replaces the streamed text); rejects with an ApiError for an
+ * `error` event, an HTTP error, or a stream that ends without an answer. Aborting the
+ * signal cancels the request, which stops the model on the server too.
+ */
+async function askStream(
+  question: string,
+  meetingId: string | null,
+  { onSources, onDelta, signal }: AskStreamHandlers = {},
+): Promise<AskAnswer> {
+  const res = await send("/api/ask/stream", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({ question, meeting_id: meetingId }),
+    signal,
+  });
+  const parser = new SseParser();
+  const result: { answer?: AskAnswer } = {};
+  const handle = (text: string) => {
+    for (const { event, data } of parser.feed(text)) {
+      const body: unknown = JSON.parse(data);
+      if (event === "sources") onSources?.((body as { sources: AskSource[] }).sources);
+      else if (event === "delta") onDelta?.((body as { text: string }).text);
+      else if (event === "answer") result.answer = body as AskAnswer;
+      else if (event === "error") {
+        const { status, detail } = body as { status: number; detail: string };
+        throw new ApiError(status, detail);
+      }
+    }
+  };
+  if (res.body) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let finished = false;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          finished = true;
+          break;
+        }
+        handle(decoder.decode(value, { stream: true }));
+      }
+      handle(decoder.decode());
+    } finally {
+      // Stopped early (an error event): tell the server we are not reading any more.
+      if (!finished) reader.cancel().catch(() => {});
+    }
+  } else {
+    handle(await res.text());
+  }
+  if (!result.answer) throw new ApiError(0, "The answer stopped before it finished. Try asking again.");
+  return result.answer;
 }
 
 export interface UploadOptions {
@@ -132,6 +204,8 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ question, meeting_id: meetingId }),
     }),
+
+  askStream,
 
   actionItems: (status: ActionItemStatus = "open", owner?: string) => {
     const params = new URLSearchParams({ status });

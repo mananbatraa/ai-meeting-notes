@@ -24,7 +24,12 @@ test("ask a question and follow a citation to the moment it was said", async ({ 
   await page.getByRole("button", { name: "Ask", exact: true }).last().click();
   await expect(page).toHaveURL(/#\/ask\?q=Who\+orders\+the\+quokka\+feeders%3F$/);
 
+  // The answer streams in word by word (through the Vite proxy, as through nginx).
   const answer = page.getByRole("article", { name: "Answer" });
+  await expect(answer.locator(".caret")).toBeVisible();
+  await expect(answer).toHaveAttribute("aria-busy", "true");
+  await expect(answer).toContainText("Offline demo answer");
+  await expect(answer).not.toHaveAttribute("aria-busy");
   await expect(answer).toContainText("quokka feeders");
   await expect(answer.getByRole("button", { name: /^Source 1: Zoo logistics sync/ })).toBeVisible();
   const sources = page.getByRole("region", { name: "Sources" });

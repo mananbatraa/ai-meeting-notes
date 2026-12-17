@@ -152,6 +152,9 @@ button.hit:hover { background: var(--bg); }
 .answer { border-left: 4px solid var(--accent); }
 .answer.unanswered { border-left-color: var(--border); }
 .answer-text { margin: 0; line-height: 1.6; }
+.answer-text .caret { display: inline-block; width: 0.5em; height: 1.1em; margin-left: 0.1em; vertical-align: text-bottom; background: var(--accent); animation: caret-blink 1s steps(1) infinite; }
+@keyframes caret-blink { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .answer-text .caret { animation: none; opacity: 0.6; } }
 button.cite { font-size: 0.72rem; line-height: 1; vertical-align: super; padding: 0.1rem 0.35rem; margin: 0 0.1rem; border-radius: 999px; border-color: var(--accent); color: var(--accent); }
 button.cite:hover { background: var(--accent); color: var(--accent-text); }
 .sources { list-style: none; padding: 0; margin: 0.25rem 0 1rem; }

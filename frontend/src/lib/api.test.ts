@@ -1,4 +1,4 @@
-import { mockFetch } from "../test/fixtures";
+import { mockFetch, sse } from "../test/fixtures";
 import { api, ApiError } from "./api";
 
 describe("api client", () => {
@@ -86,5 +86,70 @@ describe("api client", () => {
     expect(JSON.parse(calls[0]!.init!.body as string)).toEqual({ task: "x", owner: null, due_date: null, priority: "low" });
     expect(JSON.parse(calls[1]!.init!.body as string)).toEqual({ done: true });
     expect(new Headers(calls[1]!.init!.headers).get("content-type")).toBe("application/json");
+  });
+
+  describe("askStream", () => {
+    const final = { question: "q", answer: "Sam [1].", answerable: true, citations: [1], sources: [] };
+
+    it("reports sources and text as they arrive, then resolves with the checked answer", async () => {
+      const wire = sse("sources", { sources: [] }) + sse("delta", { text: "Sam é " }) + sse("delta", { text: "[1]." }) + sse("answer", final);
+      // Cut the bytes anywhere, even inside a multi-byte character.
+      const bytes = new TextEncoder().encode(wire);
+      const cut = bytes.indexOf(0xc3) + 1; // between the two bytes of "é"
+      const pieces = [bytes.slice(0, 20), bytes.slice(20, cut), bytes.slice(cut)];
+      const { calls } = mockFetch({});
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+          calls.push({ method: init?.method ?? "GET", url: String(url), init });
+          const body = new ReadableStream<Uint8Array>({
+            start(c) {
+              for (const p of pieces) c.enqueue(p);
+              c.close();
+            },
+          });
+          return new Response(body, { headers: { "content-type": "text/event-stream" } });
+        }),
+      );
+      const onSources = vi.fn();
+      const deltas: string[] = [];
+      const result = await api.askStream("q", "m-1", { onSources, onDelta: (t) => deltas.push(t) });
+      expect(result).toEqual(final);
+      expect(onSources).toHaveBeenCalledWith([]);
+      expect(deltas.join("")).toBe("Sam é [1].");
+      expect(calls[0]!.url).toBe("/api/ask/stream");
+      expect(JSON.parse(calls[0]!.init!.body as string)).toEqual({ question: "q", meeting_id: "m-1" });
+    });
+
+    it("turns an error event into an ApiError with its status", async () => {
+      mockFetch({
+        "POST /api/ask/stream": () => ({
+          stream: [sse("sources", { sources: [] }), sse("error", { status: 502, detail: "Claude API key is missing or invalid" })],
+        }),
+      });
+      const err = await api.askStream("q", null).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err).toMatchObject({ status: 502, message: "Claude API key is missing or invalid" });
+    });
+
+    it("fails when the stream ends without an answer", async () => {
+      mockFetch({ "POST /api/ask/stream": () => ({ stream: [sse("sources", { sources: [] }), sse("delta", { text: "Sam" })] }) });
+      await expect(api.askStream("q", null)).rejects.toThrow("stopped before it finished");
+    });
+
+    it("passes HTTP errors and aborts through", async () => {
+      mockFetch({ "POST /api/ask/stream": () => ({ status: 404, body: { detail: "meeting not found" } }) });
+      await expect(api.askStream("q", "nope")).rejects.toMatchObject({ status: 404, message: "meeting not found" });
+
+      const controller = new AbortController();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          controller.abort();
+          throw new DOMException("aborted", "AbortError");
+        }),
+      );
+      await expect(api.askStream("q", null, { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    });
   });
 });

@@ -59,7 +59,25 @@ export function meeting(overrides: Partial<MeetingDetail> = {}): MeetingDetail {
   };
 }
 
-type Handler = (init?: RequestInit) => { status?: number; body?: unknown } | Promise<{ status?: number; body?: unknown }>;
+type Reply = { status?: number; body?: unknown; /** Server-sent event text, delivered in these pieces. */ stream?: string[] };
+type Handler = (init?: RequestInit) => Reply | Promise<Reply>;
+
+/** SSE wire text for one event, as the backend writes it. */
+export function sse(event: string, data: unknown): string {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+/** A response body that hands out `pieces` one read at a time, like a network stream. */
+function streamBody(pieces: string[]): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  let i = 0;
+  return new ReadableStream({
+    pull(controller) {
+      if (i < pieces.length) controller.enqueue(encoder.encode(pieces[i++]));
+      else controller.close();
+    },
+  });
+}
 
 /** Install a fetch mock keyed by "METHOD path" (query string ignored unless included in the key). */
 export function mockFetch(routes: Record<string, Handler>) {
@@ -71,7 +89,8 @@ export function mockFetch(routes: Record<string, Handler>) {
     const path = url.split("?")[0];
     const handler = routes[`${method} ${url}`] ?? routes[`${method} ${path}`];
     if (!handler) return new Response(JSON.stringify({ detail: "not found" }), { status: 404 });
-    const { status = 200, body } = await handler(init);
+    const { status = 200, body, stream } = await handler(init);
+    if (stream) return new Response(streamBody(stream), { status, headers: { "content-type": "text/event-stream" } });
     if (status === 204) return new Response(null, { status });
     const isText = typeof body === "string";
     return new Response(isText ? body : JSON.stringify(body), {
