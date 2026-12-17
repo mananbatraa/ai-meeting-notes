@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 
 from ..db import NotesNotReadyError
 from ..schemas import (
@@ -29,13 +29,14 @@ from ..schemas import (
     TrackedActionItem,
     TranscriptIn,
 )
-from ..services.ask import ask
+from ..services.ask import Answer, Passage, ask, stream_ask
 from ..services.export import to_markdown
 from ..services.extraction import ExtractionError
 from ..services.pipeline import IN_FLIGHT
 from ..services.search import DocKind
 from ..services.transcript_parser import parse_transcript
 from .deps import AppContainer, get_container
+from .sse import SSE_HEADERS, iterate_closing, sse_event
 
 router = APIRouter(prefix="/api")
 
@@ -268,6 +269,43 @@ def search_meetings(
     return c.repo.search(q, kinds=frozenset(kind) if kind else None, limit=limit, offset=offset)
 
 
+def _ask_sources(passages: list[Passage], cited: set[int]) -> list[AskSource]:
+    return [
+        AskSource(
+            n=n,
+            meeting_id=p.meeting_id,
+            meeting_title=p.meeting_title,
+            meeting_date=dt.date.fromisoformat(p.meeting_date),
+            kind=p.kind.value,
+            ref=p.ref,
+            timestamp_s=p.timestamp_s,
+            text=p.text,
+            cited=n in cited,
+        )
+        for n, p in enumerate(passages, start=1)
+    ]
+
+
+def _ask_answer(question: str, result: Answer, passages: list[Passage]) -> AskAnswer:
+    return AskAnswer(
+        question=question,
+        answer=result.answer,
+        answerable=result.answerable,
+        citations=result.citations,
+        sources=_ask_sources(passages, set(result.citations)),
+    )
+
+
+def _model_error_status(e: ExtractionError) -> int:
+    return status.HTTP_503_SERVICE_UNAVAILABLE if e.retryable else status.HTTP_502_BAD_GATEWAY
+
+
+def _ask_passages(c: AppContainer, body: AskIn) -> list[Passage]:
+    if body.meeting_id is not None and not c.repo.exists(body.meeting_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "meeting not found")
+    return c.repo.retrieve_passages(body.question, meeting_id=body.meeting_id, k=c.settings.ask_max_sources)
+
+
 @router.post("/ask", response_model=AskAnswer)
 def ask_meetings(c: Container, body: AskIn) -> AskAnswer:
     """Answer a question from your meetings, citing the notes and transcript lines it used.
@@ -276,37 +314,46 @@ def ask_meetings(c: Container, body: AskIn) -> AskAnswer:
     citations, then drops citations to passages it was not given. ``answerable`` is false
     when the meetings don't say.
     """
-    if body.meeting_id is not None and not c.repo.exists(body.meeting_id):
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "meeting not found")
-    passages = c.repo.retrieve_passages(
-        body.question, meeting_id=body.meeting_id, k=c.settings.ask_max_sources
-    )
+    passages = _ask_passages(c, body)
     try:
         result = ask(c.answerer, body.question, passages)
     except ExtractionError as e:
-        code = status.HTTP_503_SERVICE_UNAVAILABLE if e.retryable else status.HTTP_502_BAD_GATEWAY
-        raise HTTPException(code, str(e)) from e
-    cited = set(result.citations)
-    return AskAnswer(
-        question=body.question,
-        answer=result.answer,
-        answerable=result.answerable,
-        citations=result.citations,
-        sources=[
-            AskSource(
-                n=n,
-                meeting_id=p.meeting_id,
-                meeting_title=p.meeting_title,
-                meeting_date=dt.date.fromisoformat(p.meeting_date),
-                kind=p.kind.value,
-                ref=p.ref,
-                timestamp_s=p.timestamp_s,
-                text=p.text,
-                cited=n in cited,
-            )
-            for n, p in enumerate(passages, start=1)
-        ],
-    )
+        raise HTTPException(_model_error_status(e), str(e)) from e
+    return _ask_answer(body.question, result, passages)
+
+
+@router.post(
+    "/ask/stream",
+    response_class=StreamingResponse,
+    responses={200: {"content": {"text/event-stream": {}}, "description": "Server-sent events"}},
+)
+def ask_meetings_stream(c: Container, body: AskIn) -> StreamingResponse:
+    """``/api/ask`` as server-sent events, so the answer appears while it is written.
+
+    Events, in order: ``sources`` (every passage the model will read, right after
+    retrieval and before the model is called), ``delta`` (``{"text"}``, answer text as it
+    is written, citations not yet checked), then exactly one of ``answer`` (the grounded
+    answer, same body as ``/api/ask``, which replaces the streamed text) or ``error``
+    (``{"status", "detail"}``, the status ``/api/ask`` would have returned). Unknown
+    meetings and invalid input still fail with a normal 404/422 before the stream starts.
+    """
+    passages = _ask_passages(c, body)
+    question = body.question
+
+    def events() -> Generator[str, None, None]:
+        sources = _ask_sources(passages, set())
+        yield sse_event("sources", {"sources": [s.model_dump(mode="json") for s in sources]})
+        try:
+            for item in stream_ask(c.answerer, question, passages):
+                if isinstance(item, str):
+                    yield sse_event("delta", {"text": item})
+                else:
+                    answer = _ask_answer(question, item, passages)
+                    yield sse_event("answer", answer.model_dump(mode="json"))
+        except ExtractionError as e:
+            yield sse_event("error", {"status": _model_error_status(e), "detail": str(e)})
+
+    return StreamingResponse(iterate_closing(events()), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 @router.get("/action-items", response_model=ActionItemInbox)
