@@ -58,7 +58,9 @@ test("check off an action item from the cross-meeting list", async ({ page }) =>
   await page.getByLabel("Owner").selectOption("Sam");
   const rows = page.getByRole("row").filter({ has: page.getByRole("checkbox") });
   await expect(rows.first()).toBeVisible();
-  await expect(rows).toContainText(Array(await rows.count()).fill("Sam"));
+  // Wait for the filtered list itself: counting rows right after the select can catch the
+  // unfiltered list before the owner query lands (a flake this test used to have).
+  await expect(rows.filter({ hasNotText: "Sam" })).toHaveCount(0);
 
   const first = rows.first();
   const task = (await first.locator("td.task").innerText()).replace(/\s+high$/i, "");
