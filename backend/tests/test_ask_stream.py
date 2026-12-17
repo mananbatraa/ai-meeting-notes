@@ -402,7 +402,7 @@ def _sse_body(answer_json: str, stop_reason: str = "end_turn") -> bytes:
     def ev(name: str, data: dict[str, Any]) -> str:
         return f"event: {name}\ndata: {json.dumps(data)}\n\n"
 
-    message = {
+    message: dict[str, Any] = {
         "id": "msg_1",
         "type": "message",
         "role": "assistant",
