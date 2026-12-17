@@ -25,6 +25,8 @@ constrained to a JSON schema and parsed straight into a validated Pydantic model
 - **Ask your meetings** a question ("What did we decide about the launch date?") and get
   a short answer where every claim cites the note or transcript lines it came from; a
   citation opens that meeting at that moment. If the meetings don't say, it says so.
+  The answer streams in as Claude writes it, with citation chips appearing as each
+  `[n]` completes.
 - **One action item list across all meetings**: overdue first, filter by owner, check
   items off without opening each meeting.
 - Long meetings (workshops, offsites) are summarised in overlapping parts and merged,
@@ -70,7 +72,8 @@ stateDiagram-v2
 
 | Path | What it does |
 |---|---|
-| `backend/app/api/routes.py` | Upload (streamed to disk with a size cap), paste, list, detail, retry, delete, Markdown export, action item editing |
+| `backend/app/api/routes.py` | Upload (streamed to disk with a size cap), paste, list, detail, retry, delete, Markdown export, action item editing, ask (JSON and server-sent events) |
+| `backend/app/api/sse.py` | Server-sent event framing; runs a blocking answer stream in the thread pool and closes it (and the upstream Claude stream) when the browser disconnects |
 | `backend/app/services/transcription.py` | `Transcriber` protocol; faster-whisper implementation, loaded lazily and shared across threads |
 | `backend/app/services/transcript_parser.py` | WebVTT / SRT / `Speaker: text` parsing, and the `[m:ss] Speaker: text` rendering sent to Claude |
 | `backend/app/services/extraction.py` | Prompts, Claude call, map-reduce for long meetings, error mapping, grounding check, offline demo extractor |
@@ -152,6 +155,18 @@ curl -X POST -H 'content-type: application/json' \
 #  "citations":[1,2],"sources":[{"n":1,"meeting_title":"Mobile launch weekly sync",
 #  "kind":"action_item","timestamp_s":15.0,"text":"Finish the payments SDK upgrade (Sam)",
 #  "cited":true}, …]}
+```
+
+Or stream it as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html),
+which is what the web app uses:
+
+```bash
+curl -N -X POST -H 'content-type: application/json' \
+  -d '{"question": "Who is doing the payments SDK upgrade?"}' localhost:8000/api/ask/stream
+# event: sources   data: {"sources":[…]}          every passage, before the model starts
+# event: delta     data: {"text":"Sam, by Fri"}   answer text as it is written (many)
+# event: answer    data: {…same body as /api/ask} grounded answer; replaces the streamed text
+# (or event: error data: {"status":503,"detail":"Claude API rate limit reached"})
 ```
 
 Interactive docs at `http://localhost:8000/docs`.
@@ -263,6 +278,22 @@ flowchart LR
   cites nothing valid is withheld and replaced by "couldn't find it". A question with no
   matching passage never reaches the model. Retrieval over the 100k-document benchmark
   index takes ~57 ms p50, small next to the model call.
+- **Answers stream, and grounding still has the last word.** `POST /api/ask/stream`
+  sends the retrieved sources first (so the page can say "Reading 9 passages…" before
+  the model starts), then the answer text as it is generated, then the grounded answer.
+  Because the answer is a structured-output JSON object, the stream is JSON text;
+  `AnswerTextStream` is a small incremental decoder that pulls the `answer` string out of
+  the partial JSON as it arrives: only the top-level key counts, and escapes and UTF-16
+  surrogate pairs split across chunks wait for their second half (tested against every
+  cut point and 1,200 random strings in random chunkings). The streamed text is a
+  preview with citations unchecked; the final `answer` event is the same grounded body
+  `/api/ask` returns and replaces it, so a withheld answer is still withheld. The browser
+  reads the stream with `fetch` (EventSource can't POST) and an incremental SSE parser,
+  and hides a citation still being written (`due Friday [1`) until it completes. Asking
+  something else or leaving the page aborts the request; the server notices the
+  disconnect and closes the answer generator once the token in flight returns, which
+  closes the HTTP stream to the Claude API, so abandoned answers stop costing tokens.
+  `X-Accel-Buffering: no` keeps nginx from holding the stream back.
 - **Uploads are streamed** to disk in 1 MB chunks with the size limit enforced while
   reading; filenames are reduced to their basename and stored under a random UUID.
 - **Everything external sits behind a protocol** (`Transcriber`, `NotesExtractor`), so
@@ -272,10 +303,10 @@ flowchart LR
 
 | Suite | Count | What it covers |
 |---|---|---|
-| Backend `pytest` | 203 (+2 opt-in) | API end to end through the real queue and SQLite, ask your meetings (question -> FTS5 query incl. syntax injection, transcript windows and merging, per-meeting cap, notes vs titles, clipping, citation grounding table, Claude request shape and stop reasons, error mapping to 502/503, scoping to one meeting, no model call without passages, demo mode end to end), search (query building incl. FTS5 syntax injection, stemming/prefix/phrase, ranking, kind filter and paging, index kept in sync through edits/transcript updates/deletes, startup backfill and version rebuild, FTS integrity check after churn), cross-meeting action items (sort, overdue, owner/status filters), pipeline failure paths, restart recovery, concurrency, Claude request shape and error mapping (mocked client), long-meeting chunking and map-reduce (part grounding, merge order, failure of one part), action item editing (validation, 404/409, lost-update race), grounding rules, transcript parsing, Markdown export, config |
+| Backend `pytest` | 235 (+2 opt-in) | API end to end through the real queue and SQLite, ask your meetings (streaming: partial-JSON decoder against every cut point, surrogate pairs and nested keys, SSE event order and final answer == `/api/ask`, error events, the real Anthropic SDK streaming over a mocked transport, closing the stream on disconnect; question -> FTS5 query incl. syntax injection, transcript windows and merging, per-meeting cap, notes vs titles, clipping, citation grounding table, Claude request shape and stop reasons, error mapping to 502/503, scoping to one meeting, no model call without passages, demo mode end to end), search (query building incl. FTS5 syntax injection, stemming/prefix/phrase, ranking, kind filter and paging, index kept in sync through edits/transcript updates/deletes, startup backfill and version rebuild, FTS integrity check after churn), cross-meeting action items (sort, overdue, owner/status filters), pipeline failure paths, restart recovery, concurrency, Claude request shape and error mapping (mocked client), long-meeting chunking and map-reduce (part grounding, merge order, failure of one part), action item editing (validation, 404/409, lost-update race), grounding rules, transcript parsing, Markdown export, config |
 | Real Whisper (CI) | 2 | faster-whisper can decode audio with the pinned PyAV; `tiny.en` transcribes speech synthesised by `espeak-ng`. Run with `uv sync --extra whisper && AMN_RUN_WHISPER=1 uv run pytest -m whisper` |
-| Frontend `vitest` | 105 | Ask page (citation chips open the cited moment, cited vs other sources, scope select only lists finished meetings, unanswerable and error states, `#/ask?q=&meeting=` routes), search results (grouping by meeting, highlights rendered as text, stale answers dropped), cross-meeting action items (filters, check-off with rollback), hash routes incl. `?t=` deep links, debounced search-as-you-type, API client, upload validation and submission, polling with fake timers, retry/delete, owner filter, transcript jump, routing, action item check-off (optimistic + rollback), edit/add/remove |
-| Playwright e2e | 6 | Ask a question, the question survives a reload, a transcript source opens the meeting at that line, an unrelated question gets "couldn't find it"; search as you type, open a hit at its transcript line, back button restores the results, phrase search; check off an item from the cross-meeting list and see it under Done after a reload; Real backend (demo mode, real queue and SQLite) behind the Vite dev server in Chromium: upload a recording, check off/edit/add/remove action items, reload to prove they persisted, Markdown download reflects the edits; paste and delete; deep links and the back button |
+| Frontend `vitest` | 116 | Ask page (answer written as it streams then replaced by the checked answer, half-written citations held back, abort on a new question or unmount, error mid-stream; SSE parser under every chunking incl. split `\r\n` and split UTF-8; citation chips open the cited moment, cited vs other sources, scope select only lists finished meetings, unanswerable and error states, `#/ask?q=&meeting=` routes), search results (grouping by meeting, highlights rendered as text, stale answers dropped), cross-meeting action items (filters, check-off with rollback), hash routes incl. `?t=` deep links, debounced search-as-you-type, API client, upload validation and submission, polling with fake timers, retry/delete, owner filter, transcript jump, routing, action item check-off (optimistic + rollback), edit/add/remove |
+| Playwright e2e | 6 | Ask a question and watch the answer stream in through the dev proxy, the question survives a reload, a transcript source opens the meeting at that line, an unrelated question gets "couldn't find it"; search as you type, open a hit at its transcript line, back button restores the results, phrase search; check off an item from the cross-meeting list and see it under Done after a reload; Real backend (demo mode, real queue and SQLite) behind the Vite dev server in Chromium: upload a recording, check off/edit/add/remove action items, reload to prove they persisted, Markdown download reflects the edits; paste and delete; deep links and the back button |
 
 ```bash
 cd backend && uv run pytest && uv run ruff check . && uv run mypy

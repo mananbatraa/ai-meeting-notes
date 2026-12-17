@@ -113,9 +113,24 @@ First build done: working backend, frontend, tests, Docker and CI.
   mypy --strict clean.
 - Frontend: 63 vitest tests passing; eslint and tsc clean; production build OK.
 
+## Status (2026-12-17, improvement run)
+
+**Done this run**
+- Streaming answers for Ask your meetings: `POST /api/ask/stream` (server-sent events:
+  `sources`, `delta`..., then `answer` or `error`). `AnswerTextStream` decodes the
+  `answer` field out of the partial structured-output JSON; `ClaudeAnswerer.stream_answer`
+  uses `client.beta.messages.stream`; `FakeAnswerer` streams word by word in demo mode.
+  `app/api/sse.py` closes the generator (and the Claude stream) on client disconnect.
+- Frontend: `SseParser` + `api.askStream` (fetch reader), AskPanel writes the answer as
+  it arrives (caret, `aria-busy`, partial citations held back), aborts on a new question.
+- Fixed a flaky e2e test (inbox owner filter counted rows before the filtered list landed).
+
+**Tests**: 235 pytest (+2 Whisper in CI), 116 vitest, 6 Playwright; ruff/mypy/eslint/tsc clean.
+
 ## Next steps
 1. Speaker diarization (who said what) for raw audio; Whisper gives no speakers today,
    which weakens owner extraction for audio uploads.
 2. Export action items to GitHub Issues / Linear.
 3. Show chunk progress ("part 3 of 8") while a long meeting is extracting.
 4. An eval set of real transcripts with expected action items to measure extraction quality.
+5. Follow-up questions on the Ask page (conversation history in retrieval and the prompt).
